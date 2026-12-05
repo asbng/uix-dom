@@ -38,6 +38,12 @@ type InputValidation = {
     enabled: boolean
 }
 
+type NodeBinding = {
+    ref: WeakRef<Datex.RefLike<unknown>>;
+    node: WeakRef<Node>;
+    handler: (...args: any[]) => void;
+};
+
 export class DOMUtils {
 
     static readonly EVENT_LISTENERS: unique symbol = Symbol.for("DOMUtils.EVENT_LISTENERS");
@@ -1211,10 +1217,14 @@ export class DOMUtils {
     }
 
     bindNode(node: Node, ref:Datex.RefLike<unknown>) {
+        const binding: NodeBinding = {ref: new WeakRef(ref), node: new WeakRef(node), handler: undefined!};
+        binding.handler = DOMUtils.bindNodeHandler(binding);
 
-        // isolated by construction (see DOMUtils.bindNodeInit), equivalent to the previous
-        // use()-declared isolatedScope callbacks
-        weakAction({node}, DOMUtils.bindNodeInit(ref), DOMUtils.bindNodeDeinit(ref));
+        // TODO: potential memory leak
+        if (ref instanceof Datex.Pointer) ref.is_persistent = true;
+
+        DOMUtils.showBoundNode(binding, node, ref);
+        Datex.ReactiveValue.observeAndInit(ref, binding.handler);
     }
 
     /*
@@ -1247,34 +1257,33 @@ export class DOMUtils {
     // shared deinit without dependencies (was: (handler, _, {val}) => val.unobserve(handler))
     private static unobserveDeinit = markIsolated((handler: any, _: unknown, {val}: {val: Datex.ReactiveValue<unknown>}) => val.unobserve(handler));
 
-    // bindNode: deps of init were (logger, Datex, isolatedScope, ref)
-    private static bindNodeInit(ref: Datex.RefLike<unknown>) {
-        return markIsolated(({node}: {node: WeakRef<Node>}) => {
-            const prevNode:{node?:WeakRef<Node>} = {node};
-            const handler = DOMUtils.bindNodeHandler(ref, prevNode);
+    /*
+     * A node binding lives as long as the node it currently shows. Every shown node is registered;
+     * collecting a node that was already replaced must not end the binding. The shown node keeps
+     * the ref alive; the registry holds it weakly because its value may be the shown node.
+     */
+    private static boundRefs = new WeakMap<Node, Datex.RefLike<unknown>>();
 
-            // TODO: potential memory leak
-            if (ref instanceof Datex.Pointer) ref.is_persistent = true;
+    private static boundNodes = new FinalizationRegistry((binding: NodeBinding) => {
+        const ref = binding.ref.deref();
+        if (!ref || binding.node.deref()) return;
+        (ref as any).is_persistent = false;
+        Datex.ReactiveValue.unobserve(ref, binding.handler);
+    });
 
-            Datex.ReactiveValue.observeAndInit(ref, handler);
-            return handler;
-        });
+    private static showBoundNode(binding: NodeBinding, node: Node, ref: Datex.RefLike<unknown>) {
+        binding.node = new WeakRef(node);
+        DOMUtils.boundRefs.set(node, ref);
+        DOMUtils.boundNodes.register(node, binding);
     }
 
-    // bindNode: deps of deinit were (Datex, ref)
-    private static bindNodeDeinit(ref: Datex.RefLike<unknown>) {
-        return markIsolated((handler: any) => {
-            (ref as any).is_persistent = false;
-            Datex.ReactiveValue.unobserve(ref, handler)
-        });
-    }
-
-    // bindNode: deps of the handler were (logger, ref, prevNode)
+    // bindNode: the handler depends only on its binding
     // TODO: dont reference 'ref' in handler, use args from handler
-    private static bindNodeHandler(ref: Datex.RefLike<unknown>, prevNode: {node?:WeakRef<Node>}) {
+    private static bindNodeHandler(binding: NodeBinding) {
         return markIsolated((..._args:any[]) => {
-            let prevNodeDeref = prevNode.node?.deref();
-            if (!prevNodeDeref) return;
+            let prevNodeDeref = binding.node.deref();
+            const ref = binding.ref.deref();
+            if (!prevNodeDeref || !ref) return;
 
             try {
                 let val = ref.val;
@@ -1286,13 +1295,13 @@ export class DOMUtils {
                         val = document.createElement("uix-fragment");
                         val.append(...childNodes);
                     }
-                    prevNode.node = new WeakRef(val);
+                    DOMUtils.showBoundNode(binding, val, ref);
                     prevNodeDeref.replaceWith(val);
                 }
                 else {
                     if (!(prevNodeDeref instanceof Text)) {
                         const node = document.createTextNode("");
-                        prevNode.node = new WeakRef(node);
+                        DOMUtils.showBoundNode(binding, node, ref);
                         prevNodeDeref.replaceWith(node);
                         prevNodeDeref = node;
                     }
